@@ -26,7 +26,7 @@ permissions:
 jobs:
   build:
     name: Build OrangeFox ${{ inputs.FOX_BRANCH || '14.1' }} (Infinix-X678B)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 360
     env:
       FOX_BRANCH: ${{ inputs.FOX_BRANCH || '14.1' }}
@@ -49,17 +49,24 @@ jobs:
       - name: Free runner disk space
         uses: rokibhasansagar/slimhub_actions@main
 
-      - name: Configure 24GB Swap Space
+      - name: Configure 16GB Swap Space
         uses: pierotofy/set-swap-space@master
         with:
-          swap-size-gb: 24
+          swap-size-gb: 16
+
+      - name: Tune swap and inspect runner resources
+        shell: bash
+        run: |
+          sudo sysctl -w vm.swappiness=10
+          nproc
+          free -h
+          df -h
 
       - name: Install Android build dependencies
         shell: bash
         run: |
           set -euo pipefail
           sudo apt update
-          sudo apt -y upgrade
           git clone --depth=1 https://gitlab.com/OrangeFox/misc/scripts "$RUNNER_TEMP/orangefox-scripts"
           cd "$RUNNER_TEMP/orangefox-scripts"
           sudo bash setup/android_build_env.sh
@@ -303,8 +310,33 @@ jobs:
             cp -f /tmp/Infinix-X678B/fox_env.sh /tmp/X678B/fox_env.sh
           fi
 
+          # Cap parallelism & runtime heaps so Clang/LLD/Soong never starve Runner.Listener
+          CPUS="$(nproc)"
+          if [ "$CPUS" -gt 2 ]; then
+            BUILD_JOBS=$((CPUS - 1))
+          else
+            BUILD_JOBS="$CPUS"
+          fi
+          export JAVA_TOOL_OPTIONS="-Xmx3g"
+          export GOGC=50
+          export SOONG_GEN_COMPDB=0
+          echo "Runner CPUs=$CPUS -> BUILD_JOBS=$BUILD_JOBS"
+          free -h
+          df -h /
+
+          (
+            while true; do
+              sleep 120
+              echo "[heartbeat $(date -u +%H:%M:%S)] $(free -m | awk '/Mem:/{printf "mem=%s/%sMB ",$3,$2} /Swap:/{printf "swap=%s/%sMB ",$3,$2}')$(df -h / | awk 'NR==2{printf "disk_free=%s",$4}')"
+            done
+          ) &
+          HB_PID=$!
+          trap 'kill "$HB_PID" 2>/dev/null || true' EXIT
+
           # Build OrangeFox vendor_boot image directly (automatically compiles all device packages without host cross-compilation)
-          mka adbd vendorbootimage 2>&1 | tee "$GITHUB_WORKSPACE/output/build-vendorboot.log"
+          m -j"$BUILD_JOBS" adbd vendorbootimage 2>&1 | tee "$GITHUB_WORKSPACE/output/build-vendorboot.log"
+          kill "$HB_PID" 2>/dev/null || true
+          trap - EXIT
 
           # Verify generated vendor_boot.img and ramdisk contents
           test -s "$FOX_ROOT/out/target/product/$DEVICE_NAME/vendor_boot.img"
