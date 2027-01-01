@@ -45,24 +45,50 @@ def clone_repo(
     strip_git: bool = True,
     retries: int = 4,
     label: str = "",
+    sparse_patterns: list[str] | None = None,
 ) -> None:
     if dest.exists():
         shutil.rmtree(dest)
     dest.parent.mkdir(parents=True, exist_ok=True)
-    cmd = [
-        "git", "clone",
-        "--depth=1",
-        "--single-branch",
-        "--no-tags",
-        "-b", short_rev(branch),
-        url,
-        str(dest),
-    ]
+    if sparse_patterns:
+        cmd = [
+            "git", "clone",
+            "--depth=1",
+            "--single-branch",
+            "--no-tags",
+            "--filter=blob:none",
+            "--no-checkout",
+            "-b", short_rev(branch),
+            url,
+            str(dest),
+        ]
+    else:
+        cmd = [
+            "git", "clone",
+            "--depth=1",
+            "--single-branch",
+            "--no-tags",
+            "-b", short_rev(branch),
+            url,
+            str(dest),
+        ]
     last_err = ""
     for attempt in range(1, retries + 1):
         env = os.environ.copy()
         env["GIT_TERMINAL_PROMPT"] = "0"
         r = subprocess.run(cmd, text=True, capture_output=True, env=env)
+        if r.returncode == 0 and sparse_patterns:
+            r2 = subprocess.run(
+                ["git", "-C", str(dest), "sparse-checkout", "set", "--no-cone", *sparse_patterns],
+                text=True, capture_output=True, env=env,
+            )
+            if r2.returncode == 0:
+                r = subprocess.run(
+                    ["git", "-C", str(dest), "checkout", "--force", "HEAD"],
+                    text=True, capture_output=True, env=env,
+                )
+            else:
+                r = r2
         if r.returncode == 0:
             if strip_git:
                 git_dir = dest / ".git"
@@ -165,6 +191,28 @@ def main() -> int:
         "prebuilts/bazel/darwin-x86_64",
     )
 
+    # For huge prebuilt repos in fox_14.1, fetch only the single active toolchain version
+    # (saves ~25-30 GB so even 72 GiB private runners fit comfortably).
+    sparse_map: dict[str, list[str]] = {}
+    if args.branch == "14.1":
+        sparse_map = {
+            "prebuilts/clang/host/linux-x86": [
+                "/*",
+                "!/clang-3289846/",
+                "!/clang-r450784e/",
+                "!/clang-r475365b/",
+                "!/clang-r487747c/",
+                "!/clang-r498229b/",
+                "!/docs/",
+                "!/mlgo-models/",
+            ],
+            "prebuilts/rust": [
+                "/*",
+                "!/linux-x86/1.73.0/",
+                "!/linux-x86/1.74.1/",
+            ],
+        }
+
     with tempfile.TemporaryDirectory(prefix="ofox_sync_") as tmp:
         tmp_dir = Path(tmp)
         sync_dir = tmp_dir / "sync"
@@ -222,7 +270,15 @@ def main() -> int:
         print(f"=== Cloning {total} shallow repos (jobs={args.jobs}, stripping .git immediately) ===", flush=True)
         with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
             futs = {
-                pool.submit(clone_repo, url, rev, dest, strip_git=True, label=path): path
+                pool.submit(
+                    clone_repo,
+                    url,
+                    rev,
+                    dest,
+                    strip_git=True,
+                    label=path,
+                    sparse_patterns=sparse_map.get(path),
+                ): path
                 for url, rev, dest, path in clone_list
             }
             for fut in as_completed(futs):
