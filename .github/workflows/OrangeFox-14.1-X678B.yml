@@ -79,20 +79,15 @@ jobs:
           cd "$RUNNER_TEMP/orangefox-scripts"
           sudo bash setup/android_build_env.sh
 
-      - name: Sync OrangeFox source
+      - name: Sync OrangeFox source (zero-.repo shallow clone)
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p "$GITHUB_WORKSPACE/OrangeFox"
-          cd "$GITHUB_WORKSPACE/OrangeFox"
-          git config --global user.name 'OrangeFox Builder'
-          git config --global user.email 'orangefox-builder@users.noreply.github.com'
-          git clone --depth=1 https://gitlab.com/OrangeFox/sync.git
-          cd sync
-          # Shallow-clone auxiliary OrangeFox repos to save disk space and sync time
-          sed -i -E 's|^([[:space:]]*)git clone ([^-])|\1git clone --depth=1 \2|' orangefox_sync.sh
-          ./orangefox_sync.sh --branch "$FOX_BRANCH" --path "$FOX_ROOT"
-          echo "=== Disk usage after sync ==="
+          python3 "$GITHUB_WORKSPACE/repo_self/.github/scripts/sync_orangefox_shallow.py" \
+            --branch "$FOX_BRANCH" \
+            --path "$FOX_ROOT" \
+            --jobs 3
+          echo "=== Disk usage after shallow sync ==="
           df -h /
           du -sh "$FOX_ROOT" || true
 
@@ -356,10 +351,7 @@ jobs:
           else
             BUILD_JOBS=$((CPUS - 1))
           fi
-          export JAVA_TOOL_OPTIONS="-Xmx2g"
-          export GOGC=40
-          export GOMEMLIMIT=4GiB
-          export GOMAXPROCS="$BUILD_JOBS"
+          export JAVA_TOOL_OPTIONS="-Xmx3g"
           export SOONG_GEN_COMPDB=0
 
           echo "=== [$PHASE_NAME] CPUs=$CPUS Mem=${MEM_MB}MB BUILD_JOBS=$BUILD_JOBS target='$PHASE_TARGET' max=${PHASE_MINUTES}m ==="
@@ -370,32 +362,31 @@ jobs:
           (
             while true; do
               sleep 60
-              echo "[hb $(date -u +%H:%M:%S)] $(free -m | awk '/Mem:/{printf "mem=%s/%sMB ",$3,$2} /Swap:/{printf "swap=%s/%sMB ",$3,$2}')$(df -h / | awk 'NR==2{printf "disk_free=%s ",$4}')$(awk '{printf "load=%s",$1}' /proc/loadavg)"
+              last_line=$(tail -n 1 "$LOG_FILE" 2>/dev/null | cut -c1-120 || true)
+              echo "[hb $(date -u +%H:%M:%S)] $(free -m | awk '/Mem:/{printf "mem=%s/%sMB ",$3,$2} /Swap:/{printf "swap=%s/%sMB ",$3,$2}')$(df -h / | awk 'NR==2{printf "disk_free=%s ",$4}')$(awk '{printf "load=%s",$1}' /proc/loadavg) | ${last_line}"
             done
           ) &
           HB_PID=$!
-          trap 'kill "$HB_PID" 2>/dev/null || true' EXIT
+          trap 'pkill -P "$HB_PID" 2>/dev/null || true; kill "$HB_PID" 2>/dev/null || true' EXIT
 
           START_TS=$(date +%s)
           read -r -a TARGET_ARGS <<< "$PHASE_TARGET"
           SOONG_UI="$FOX_ROOT/build/soong/soong_ui.bash"
           test -x "$SOONG_UI"
+          # Redirect directly to $LOG_FILE (no pipe to `tee`) so timeout can never hang on an inherited stdout fd.
           set +e
           if [ "$PHASE_MINUTES" -gt 0 ]; then
-            # Run at lower CPU/IO priority so Runner.Listener is never starved;
-            # call soong_ui.bash directly (not shell function `m`) so timeout/nice/ionice work;
-            # SIGINT lets Ninja cleanly flush .ninja_log and .ninja_deps on checkpoint;
-            # tee -i ignores SIGINT so trailing build output is flushed completely.
-            timeout -s INT -k 60 "${PHASE_MINUTES}m" nice -n 10 ionice -c 3 "$SOONG_UI" --make-mode -j"$BUILD_JOBS" "${TARGET_ARGS[@]}" 2>&1 | tee -ia "$LOG_FILE"
-            RC=${PIPESTATUS[0]}
+            timeout -s INT -k 60 "${PHASE_MINUTES}m" nice -n 10 "$SOONG_UI" --make-mode -j"$BUILD_JOBS" "${TARGET_ARGS[@]}" >>"$LOG_FILE" 2>&1
+            RC=$?
           else
-            nice -n 10 ionice -c 3 "$SOONG_UI" --make-mode -j"$BUILD_JOBS" "${TARGET_ARGS[@]}" 2>&1 | tee -ia "$LOG_FILE"
-            RC=${PIPESTATUS[0]}
+            nice -n 10 "$SOONG_UI" --make-mode -j"$BUILD_JOBS" "${TARGET_ARGS[@]}" >>"$LOG_FILE" 2>&1
+            RC=$?
           fi
           set -e
           END_TS=$(date +%s)
           ELAPSED=$((END_TS - START_TS))
 
+          pkill -P "$HB_PID" 2>/dev/null || true
           kill "$HB_PID" 2>/dev/null || true
           wait "$HB_PID" 2>/dev/null || true
           trap - EXIT
