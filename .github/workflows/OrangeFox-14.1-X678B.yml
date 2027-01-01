@@ -54,58 +54,33 @@ jobs:
         with:
           swap-size-gb: 20
 
-      - name: Tune memory, enable zram, protect runner, and inspect resources
+      - name: Tune memory, enable zram, and inspect resources
         shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           # Enable zstd zram at higher priority than disk swap so sudden Go/Clang spikes compress in RAM
-          # instead of stalling on Azure SSD swap.
-          if sudo modprobe zram num_devices=1 2>/dev/null; then
+          # instead of stalling on Azure SSD swap. Reuse cleanly if runner already activated zram0.
+          if sudo modprobe zram num_devices=1 2>/dev/null && [ -e /sys/block/zram0/disksize ]; then
             ZRAM_BYTES=$(( $(awk '/MemTotal:/{print $2}' /proc/meminfo) * 1024 / 2 ))
-            echo zstd | sudo tee /sys/block/zram0/comp_algorithm >/dev/null || true
-            echo "$ZRAM_BYTES" | sudo tee /sys/block/zram0/disksize >/dev/null
-            sudo mkswap /dev/zram0 >/dev/null
-            sudo swapon -p 100 /dev/zram0 || true
+            if ! swapon --show --noheadings | grep -q '/dev/zram0'; then
+              echo zstd | sudo tee /sys/block/zram0/comp_algorithm >/dev/null || true
+              echo 1 | sudo tee /sys/block/zram0/reset >/dev/null || true
+              echo zstd | sudo tee /sys/block/zram0/comp_algorithm >/dev/null || true
+              if echo "$ZRAM_BYTES" | sudo tee /sys/block/zram0/disksize >/dev/null; then
+                sudo mkswap /dev/zram0 >/dev/null && sudo swapon -p 100 /dev/zram0 || true
+              fi
+            else
+              echo "zram0 already active, keeping existing configuration."
+            fi
           fi
           sudo sysctl -w vm.swappiness=60
           sudo sysctl -w vm.vfs_cache_pressure=50
-          cat > "$RUNNER_TEMP/ci_diag.sh" <<'DIAG_EOF'
-          #!/usr/bin/env bash
-          set +e
-          MSG="${1:-heartbeat}"
-          [ -z "${GH_TOKEN:-}" ] && exit 0
-          RID_FILE="$RUNNER_TEMP/ci_diag_rid"
-          HIST_FILE="$RUNNER_TEMP/ci_diag_hist"
-          if [ ! -s "$RID_FILE" ]; then
-            existing=$(curl -sf -H "Authorization: Bearer $GH_TOKEN" "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/tags/ci-diag" 2>/dev/null | python3 -c "import sys,json; print(json.load(sys.stdin).get('id',''))" 2>/dev/null || true)
-            if [ -n "$existing" ]; then
-              echo "$existing" > "$RID_FILE"
-            else
-              created=$(curl -sf -X POST -H "Authorization: Bearer $GH_TOKEN" -H "Content-Type: application/json" \
-                -d "{\"tag_name\":\"ci-diag\",\"name\":\"CI Live Telemetry\",\"prerelease\":true,\"target_commitish\":\"$GITHUB_SHA\",\"body\":\"init\"}" \
-                "https://api.github.com/repos/$GITHUB_REPOSITORY/releases" 2>/dev/null | python3 -c "import sys,json; print(json.load(sys.stdin).get('id',''))" 2>/dev/null || true)
-              [ -n "$created" ] && echo "$created" > "$RID_FILE"
-            fi
-          fi
-          RID=$(cat "$RID_FILE" 2>/dev/null || true)
-          [ -z "$RID" ] && exit 0
-          printf '[%s] %s\n' "$(date -u +%H:%M:%S)" "$MSG" >> "$HIST_FILE"
-          tail -n 30 "$HIST_FILE" > "${HIST_FILE}.tmp" && mv -f "${HIST_FILE}.tmp" "$HIST_FILE"
-          BODY=$( { printf 'run=%s sha=%s\n' "$GITHUB_RUN_ID" "${GITHUB_SHA:0:7}"; cat "$HIST_FILE"; } | python3 -c 'import sys,json; print(json.dumps({"body": sys.stdin.read()[:60000]}))')
-          curl -sf -X PATCH -H "Authorization: Bearer $GH_TOKEN" -H "Content-Type: application/json" \
-            -d "$BODY" "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/$RID" >/dev/null 2>&1 || true
-          DIAG_EOF
-          chmod +x "$RUNNER_TEMP/ci_diag.sh"
-          rm -f "$RUNNER_TEMP/ci_diag_hist"
           echo "=== CPU / Memory / Swap / Disk ==="
-          INFO=$(printf "CPUs=%s | %s | %s | %s" "$(nproc)" "$(free -m | awk '/Mem:/{printf "mem=%s/%sMB",$3,$2}')" "$(swapon --show --noheadings | awk '{printf "%s=%s(%s) ",$1,$3,$5}')" "$(df -h / | awk 'NR==2{printf "disk_free=%s(%s)",$4,$5}')")
-          echo "$INFO"
+          nproc
+          free -h
           swapon --show
           df -h / /mnt 2>/dev/null | uniq
           lsblk -o NAME,SIZE,TYPE,MOUNTPOINT 2>/dev/null || true
-          "$RUNNER_TEMP/ci_diag.sh" "STEP5 $INFO" || true
 
       - name: Install Android build dependencies
         shell: bash
@@ -118,20 +93,15 @@ jobs:
 
       - name: Sync OrangeFox source (zero-.repo shallow clone)
         shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          "$RUNNER_TEMP/ci_diag.sh" "STEP7_SYNC_START $(df -h / | awk 'NR==2{print "avail="$4}')" || true
           python3 "$GITHUB_WORKSPACE/repo_self/.github/scripts/sync_orangefox_shallow.py" \
             --branch "$FOX_BRANCH" \
             --path "$FOX_ROOT" \
             --jobs 3
           echo "=== Disk usage after shallow sync ==="
           df -h /
-          SYNC_DU=$(du -sh "$FOX_ROOT" 2>/dev/null || echo "?")
-          echo "$SYNC_DU"
-          "$RUNNER_TEMP/ci_diag.sh" "STEP7_SYNC_DONE $SYNC_DU $(df -h / | awk 'NR==2{print "used="$3" avail="$4" pct="$5}')" || true
+          du -sh "$FOX_ROOT" || true
 
       - name: Setup Device Tree, Common Tree & Latest Modules (17.0 / sixteen-mck)
         shell: bash
@@ -326,8 +296,6 @@ jobs:
 
       - name: Prepare build script & generate Soong/Ninja graph
         shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           cd "$FOX_ROOT"
@@ -352,13 +320,6 @@ jobs:
             exit 0
           fi
 
-          # Keep Runner processes protected from OOM killer
-          for p in $(pgrep -f 'Runner\.(Listener|Worker)' || true); do
-            echo -1000 | sudo tee "/proc/$p/oom_score_adj" >/dev/null || true
-          done
-
-          "$RUNNER_TEMP/ci_diag.sh" "[$PHASE_NAME] ENTERING envsetup/lunch" || true
-
           cd "$FOX_ROOT"
           mkdir -p "$GITHUB_WORKSPACE/output"
           set +u
@@ -382,8 +343,6 @@ jobs:
             lunch "${PRODUCT_NAME}-eng"
           fi
 
-          "$RUNNER_TEMP/ci_diag.sh" "[$PHASE_NAME] LUNCH_DONE $(free -m | awk '/Mem:/{printf "mem=%s/%sMB ",$3,$2} /Swap:/{printf "swap=%s/%sMB ",$3,$2}')$(df -h / | awk 'NR==2{printf "disk_free=%s",$4}')" || true
-
           # Ensure /tmp/X678B/fox_env.sh and /tmp/Infinix-X678B/fox_env.sh both exist for OrangeFox_A14.sh
           mkdir -p /tmp/X678B /tmp/Infinix-X678B
           if [ -f /tmp/X678B/fox_env.sh ] && [ ! -f /tmp/Infinix-X678B/fox_env.sh ]; then
@@ -399,7 +358,7 @@ jobs:
           if [ "$PHASE_TARGET" = "nothing" ]; then
             # soong_ui strips GOMAXPROCS/GOMEMLIMIT from child env, so use kernel CPU affinity (taskset)
             # to physically keep cores 2-3 free for Runner.Worker/kswapd/zram during soong_build!
-            HB_INTERVAL=10
+            HB_INTERVAL=15
             if [ "$CPUS" -ge 4 ]; then
               TASKSET_MASK="0,1"
               BUILD_JOBS=2
@@ -410,10 +369,11 @@ jobs:
               BUILD_JOBS=1
             fi
           elif [ "$MEM_MB" -ge 14000 ] && [ "$CPUS" -gt 2 ]; then
-            # Leave 1 CPU physically free for Runner.Worker and telemetry during heavy clang++/ld.lld links.
             LAST_CORE=$((CPUS - 2))
             TASKSET_MASK="0-${LAST_CORE}"
             BUILD_JOBS=$((CPUS - 1))
+          elif [ "$MEM_MB" -lt 10000 ]; then
+            BUILD_JOBS=1
           else
             BUILD_JOBS="$CPUS"
           fi
@@ -434,7 +394,6 @@ jobs:
               top_ps=$(ps -eo pcpu,rss,comm --sort=-rss --no-headers 2>/dev/null | head -n 3 | awk '{printf "%s:%.0f%%/%dM ",$3,$1,$2/1024}')
               last_line=$(tail -n 1 "$LOG_FILE" 2>/dev/null | cut -c1-100 || true)
               echo "[hb $(date -u +%H:%M:%S)] ${stats}${dsk} load=${ld} | ${top_ps}| ${last_line}"
-              "$RUNNER_TEMP/ci_diag.sh" "[$PHASE_NAME] ${stats}${dsk} ld=${ld} | ${top_ps}| ${last_line}" || true
             done
           ) &
           HB_PID=$!
@@ -443,18 +402,27 @@ jobs:
           START_TS=$(date +%s)
           read -r -a TARGET_ARGS <<< "$PHASE_TARGET"
           SOONG_UI="$FOX_ROOT/build/soong/soong_ui.bash"
+          NINJA_BIN="$FOX_ROOT/prebuilts/build-tools/linux-x86/bin/ninja"
+          COMBINED_NINJA="$FOX_ROOT/out/combined-${PRODUCT_NAME}.ninja"
           test -x "$SOONG_UI"
           RUN_PREFIX=(nice -n 10)
           if [ -n "$TASKSET_MASK" ]; then
             RUN_PREFIX=(taskset -c "$TASKSET_MASK" nice -n 10)
           fi
+          # Reuse the generated combined ninja graph directly in Phases 1..N so soong_build never re-runs!
+          if [ "$PHASE_TARGET" != "nothing" ] && [ -x "$NINJA_BIN" ] && [ -s "$COMBINED_NINJA" ]; then
+            BUILD_CMD=("$NINJA_BIN" -f "$COMBINED_NINJA" -j"$BUILD_JOBS" "${TARGET_ARGS[@]}")
+            echo "[$PHASE_NAME] Using prebuilt ninja graph: $COMBINED_NINJA"
+          else
+            BUILD_CMD=("$SOONG_UI" --make-mode -j"$BUILD_JOBS" "${TARGET_ARGS[@]}")
+          fi
           # Redirect directly to $LOG_FILE (no pipe to `tee`) so timeout can never hang on an inherited stdout fd.
           set +e
           if [ "$PHASE_MINUTES" -gt 0 ]; then
-            timeout -s INT -k 60 "${PHASE_MINUTES}m" "${RUN_PREFIX[@]}" "$SOONG_UI" --make-mode -j"$BUILD_JOBS" "${TARGET_ARGS[@]}" >>"$LOG_FILE" 2>&1
+            timeout -s INT -k 60 "${PHASE_MINUTES}m" "${RUN_PREFIX[@]}" "${BUILD_CMD[@]}" >>"$LOG_FILE" 2>&1
             RC=$?
           else
-            "${RUN_PREFIX[@]}" "$SOONG_UI" --make-mode -j"$BUILD_JOBS" "${TARGET_ARGS[@]}" >>"$LOG_FILE" 2>&1
+            "${RUN_PREFIX[@]}" "${BUILD_CMD[@]}" >>"$LOG_FILE" 2>&1
             RC=$?
           fi
           set -e
@@ -466,15 +434,16 @@ jobs:
           wait "$HB_PID" 2>/dev/null || true
           trap - EXIT
 
-          # Wait briefly for any lingering compiler/linker children to release memory
           sleep 2
 
-          SNAP=$(printf "RC=%s elapsed=%ss\n%s\n%s\nLOG:\n%s\n" "$RC" "$ELAPSED" "$(free -h)" "$(df -h /)" "$(tail -n 10 "$LOG_FILE" 2>/dev/null || true)")
-          echo "=== [$PHASE_NAME] Snapshot: ==="
-          echo "$SNAP"
+          echo "=== [$PHASE_NAME] Snapshot: RC=$RC elapsed=${ELAPSED}s ==="
+          free -h
+          swapon --show || true
+          df -h /
           du -sh "$FOX_ROOT/out" 2>/dev/null || true
           sudo dmesg -T 2>/dev/null | grep -iE 'oom|killed process|out of memory|no space|i/o error' | tail -n 10 || true
-          "$RUNNER_TEMP/ci_diag.sh" "[$PHASE_NAME] END\n$SNAP" || true
+          echo "--- last 15 lines of build log ---"
+          tail -n 15 "$LOG_FILE" 2>/dev/null || true
 
           if [ "$RC" -eq 0 ]; then
             if [ "$PHASE_TARGET" != "nothing" ] && [ -s "$FOX_ROOT/out/target/product/$DEVICE_NAME/vendor_boot.img" ]; then
@@ -484,7 +453,6 @@ jobs:
             exit 0
           fi
 
-          # Clean checkpoint timeout: let the next phase resume Ninja incrementally
           if [ "$PHASE_MINUTES" -gt 0 ] && [ "$RC" -eq 124 ]; then
             echo "=== [$PHASE_NAME] CHECKPOINT REACHED (${ELAPSED}s) - resuming in next step ==="
             exit 0
@@ -503,32 +471,22 @@ jobs:
 
       - name: Build OrangeFox (Phase 1 - max 14m)
         shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: '"$RUNNER_TEMP/ofox_build_phase.sh" "Phase 1" "adbd vendorbootimage" 14'
 
       - name: Build OrangeFox (Phase 2 - max 14m)
         shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: '"$RUNNER_TEMP/ofox_build_phase.sh" "Phase 2" "adbd vendorbootimage" 14'
 
       - name: Build OrangeFox (Phase 3 - max 14m)
         shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: '"$RUNNER_TEMP/ofox_build_phase.sh" "Phase 3" "adbd vendorbootimage" 14'
 
       - name: Build OrangeFox (Phase 4 - max 20m)
         shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: '"$RUNNER_TEMP/ofox_build_phase.sh" "Phase 4" "adbd vendorbootimage" 20'
 
       - name: Build OrangeFox (Phase 5 - max 20m)
         shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: '"$RUNNER_TEMP/ofox_build_phase.sh" "Phase 5" "adbd vendorbootimage" 20'
 
       - name: Verify generated vendor_boot image
