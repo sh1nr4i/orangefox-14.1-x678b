@@ -56,6 +56,8 @@ jobs:
 
       - name: Tune memory, protect runner, and inspect resources
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           sudo sysctl -w vm.swappiness=60
@@ -63,12 +65,34 @@ jobs:
           for p in $(pgrep -f 'Runner\.(Listener|Worker)' || true); do
             echo -1000 | sudo tee "/proc/$p/oom_score_adj" >/dev/null || true
           done
+          cat > "$RUNNER_TEMP/ci_diag.sh" <<'DIAG_EOF'
+          #!/usr/bin/env bash
+          set +e
+          MSG="${1:-heartbeat}"
+          [ -z "${GH_TOKEN:-}" ] && exit 0
+          RID_FILE="$RUNNER_TEMP/ci_diag_rid"
+          if [ ! -s "$RID_FILE" ]; then
+            existing=$(curl -sf -H "Authorization: Bearer $GH_TOKEN" "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/tags/ci-diag" 2>/dev/null | python3 -c "import sys,json; print(json.load(sys.stdin).get('id',''))" 2>/dev/null || true)
+            if [ -n "$existing" ]; then
+              echo "$existing" > "$RID_FILE"
+            else
+              created=$(curl -sf -X POST -H "Authorization: Bearer $GH_TOKEN" -H "Content-Type: application/json" \
+                -d "{\"tag_name\":\"ci-diag\",\"name\":\"CI Live Telemetry\",\"prerelease\":true,\"target_commitish\":\"$GITHUB_SHA\",\"body\":\"init\"}" \
+                "https://api.github.com/repos/$GITHUB_REPOSITORY/releases" 2>/dev/null | python3 -c "import sys,json; print(json.load(sys.stdin).get('id',''))" 2>/dev/null || true)
+              [ -n "$created" ] && echo "$created" > "$RID_FILE"
+            fi
+          fi
+          RID=$(cat "$RID_FILE" 2>/dev/null || true)
+          [ -z "$RID" ] && exit 0
+          BODY=$(printf 'run=%s sha=%s time=%s\n%s\n' "$GITHUB_RUN_ID" "${GITHUB_SHA:0:7}" "$(date -u +%H:%M:%S)" "$MSG" | python3 -c 'import sys,json; print(json.dumps({"body": sys.stdin.read()[:60000]}))')
+          curl -sf -X PATCH -H "Authorization: Bearer $GH_TOKEN" -H "Content-Type: application/json" \
+            -d "$BODY" "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/$RID" >/dev/null 2>&1 || true
+          DIAG_EOF
+          chmod +x "$RUNNER_TEMP/ci_diag.sh"
           echo "=== CPU / Memory / Swap / Disk ==="
-          nproc
-          free -h
-          swapon --show
-          df -h
-          lsblk || true
+          INFO=$(printf "CPUs=%s\n%s\n%s\n%s\n%s\n" "$(nproc)" "$(free -h)" "$(swapon --show)" "$(df -h / /mnt 2>/dev/null | uniq)" "$(lsblk -o NAME,SIZE,TYPE,MOUNTPOINT 2>/dev/null || true)")
+          echo "$INFO"
+          "$RUNNER_TEMP/ci_diag.sh" "STEP5_RESOURCES:\n$INFO" || true
 
       - name: Install Android build dependencies
         shell: bash
@@ -81,15 +105,20 @@ jobs:
 
       - name: Sync OrangeFox source (zero-.repo shallow clone)
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          "$RUNNER_TEMP/ci_diag.sh" "STEP7_SYNC_START $(df -h / | awk 'NR==2{print "avail="$4}')" || true
           python3 "$GITHUB_WORKSPACE/repo_self/.github/scripts/sync_orangefox_shallow.py" \
             --branch "$FOX_BRANCH" \
             --path "$FOX_ROOT" \
             --jobs 3
           echo "=== Disk usage after shallow sync ==="
           df -h /
-          du -sh "$FOX_ROOT" || true
+          SYNC_DU=$(du -sh "$FOX_ROOT" 2>/dev/null || echo "?")
+          echo "$SYNC_DU"
+          "$RUNNER_TEMP/ci_diag.sh" "STEP7_SYNC_DONE $SYNC_DU $(df -h / | awk 'NR==2{print "used="$3" avail="$4" pct="$5}')" || true
 
       - name: Setup Device Tree, Common Tree & Latest Modules (17.0 / sixteen-mck)
         shell: bash
@@ -284,6 +313,8 @@ jobs:
 
       - name: Prepare build script & generate Soong/Ninja graph
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           cd "$FOX_ROOT"
@@ -313,6 +344,8 @@ jobs:
             echo -1000 | sudo tee "/proc/$p/oom_score_adj" >/dev/null || true
           done
 
+          "$RUNNER_TEMP/ci_diag.sh" "[$PHASE_NAME] ENTERING envsetup/lunch" || true
+
           cd "$FOX_ROOT"
           mkdir -p "$GITHUB_WORKSPACE/output"
           set +u
@@ -335,6 +368,8 @@ jobs:
           else
             lunch "${PRODUCT_NAME}-eng"
           fi
+
+          "$RUNNER_TEMP/ci_diag.sh" "[$PHASE_NAME] LUNCH_DONE $(free -m | awk '/Mem:/{printf "mem=%s/%sMB ",$3,$2} /Swap:/{printf "swap=%s/%sMB ",$3,$2}')$(df -h / | awk 'NR==2{printf "disk_free=%s",$4}')" || true
 
           # Ensure /tmp/X678B/fox_env.sh and /tmp/Infinix-X678B/fox_env.sh both exist for OrangeFox_A14.sh
           mkdir -p /tmp/X678B /tmp/Infinix-X678B
@@ -361,9 +396,17 @@ jobs:
 
           (
             while true; do
-              sleep 60
-              last_line=$(tail -n 1 "$LOG_FILE" 2>/dev/null | cut -c1-120 || true)
-              echo "[hb $(date -u +%H:%M:%S)] $(free -m | awk '/Mem:/{printf "mem=%s/%sMB ",$3,$2} /Swap:/{printf "swap=%s/%sMB ",$3,$2}')$(df -h / | awk 'NR==2{printf "disk_free=%s ",$4}')$(awk '{printf "load=%s",$1}' /proc/loadavg) | ${last_line}"
+              sleep 30
+              stats=$(free -m | awk '/Mem:/{printf "mem=%s/%sMB ",$3,$2} /Swap:/{printf "swap=%s/%sMB ",$3,$2}')
+              dsk=$(df -h / | awk 'NR==2{printf "disk_free=%s (%s)",$4,$5}')
+              ld=$(awk '{print $1" "$2}' /proc/loadavg)
+              top_ps=$(ps -eo pid,pcpu,pmem,rss,comm --sort=-rss 2>/dev/null | head -n 5 | tr '\n' '|' || true)
+              last_lines=$(tail -n 3 "$LOG_FILE" 2>/dev/null | cut -c1-140 || true)
+              echo "[hb $(date -u +%H:%M:%S)] ${stats}${dsk} load=${ld} | ${last_lines}"
+              "$RUNNER_TEMP/ci_diag.sh" "[$PHASE_NAME] ${stats}${dsk} load=${ld}
+          PS: ${top_ps}
+          LOG:
+          ${last_lines}" || true
             done
           ) &
           HB_PID=$!
@@ -394,14 +437,12 @@ jobs:
           # Wait briefly for any lingering compiler/linker children to release memory
           sleep 2
 
-          echo "=== [$PHASE_NAME] Snapshot: RC=$RC elapsed=${ELAPSED}s ==="
-          free -h
-          swapon --show || true
-          df -h /
+          SNAP=$(printf "RC=%s elapsed=%ss\n%s\n%s\nLOG:\n%s\n" "$RC" "$ELAPSED" "$(free -h)" "$(df -h /)" "$(tail -n 10 "$LOG_FILE" 2>/dev/null || true)")
+          echo "=== [$PHASE_NAME] Snapshot: ==="
+          echo "$SNAP"
           du -sh "$FOX_ROOT/out" 2>/dev/null || true
           sudo dmesg -T 2>/dev/null | grep -iE 'oom|killed process|out of memory|no space|i/o error' | tail -n 10 || true
-          echo "--- last 15 lines of build log ---"
-          tail -n 15 "$LOG_FILE" 2>/dev/null || true
+          "$RUNNER_TEMP/ci_diag.sh" "[$PHASE_NAME] END\n$SNAP" || true
 
           if [ "$RC" -eq 0 ]; then
             if [ "$PHASE_TARGET" != "nothing" ] && [ -s "$FOX_ROOT/out/target/product/$DEVICE_NAME/vendor_boot.img" ]; then
@@ -430,22 +471,32 @@ jobs:
 
       - name: Build OrangeFox (Phase 1 - max 14m)
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: '"$RUNNER_TEMP/ofox_build_phase.sh" "Phase 1" "adbd vendorbootimage" 14'
 
       - name: Build OrangeFox (Phase 2 - max 14m)
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: '"$RUNNER_TEMP/ofox_build_phase.sh" "Phase 2" "adbd vendorbootimage" 14'
 
       - name: Build OrangeFox (Phase 3 - max 14m)
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: '"$RUNNER_TEMP/ofox_build_phase.sh" "Phase 3" "adbd vendorbootimage" 14'
 
       - name: Build OrangeFox (Phase 4 - max 20m)
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: '"$RUNNER_TEMP/ofox_build_phase.sh" "Phase 4" "adbd vendorbootimage" 20'
 
       - name: Build OrangeFox (Phase 5 - max 20m)
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: '"$RUNNER_TEMP/ofox_build_phase.sh" "Phase 5" "adbd vendorbootimage" 20'
 
       - name: Verify generated vendor_boot image
