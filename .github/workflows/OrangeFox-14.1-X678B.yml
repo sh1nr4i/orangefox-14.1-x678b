@@ -49,18 +49,26 @@ jobs:
       - name: Free runner disk space
         uses: rokibhasansagar/slimhub_actions@main
 
-      - name: Configure 16GB Swap Space
+      - name: Configure 20GB Swap Space
         uses: pierotofy/set-swap-space@master
         with:
-          swap-size-gb: 16
+          swap-size-gb: 20
 
-      - name: Tune swap and inspect runner resources
+      - name: Tune memory, protect runner, and inspect resources
         shell: bash
         run: |
-          sudo sysctl -w vm.swappiness=10
+          set -euo pipefail
+          sudo sysctl -w vm.swappiness=60
+          sudo sysctl -w vm.vfs_cache_pressure=50
+          for p in $(pgrep -f 'Runner\.(Listener|Worker)' || true); do
+            echo -1000 | sudo tee "/proc/$p/oom_score_adj" >/dev/null || true
+          done
+          echo "=== CPU / Memory / Swap / Disk ==="
           nproc
           free -h
+          swapon --show
           df -h
+          lsblk || true
 
       - name: Install Android build dependencies
         shell: bash
@@ -81,7 +89,12 @@ jobs:
           git config --global user.email 'orangefox-builder@users.noreply.github.com'
           git clone --depth=1 https://gitlab.com/OrangeFox/sync.git
           cd sync
+          # Shallow-clone auxiliary OrangeFox repos to save disk space and sync time
+          sed -i -E 's|^([[:space:]]*)git clone ([^-])|\1git clone --depth=1 \2|' orangefox_sync.sh
           ./orangefox_sync.sh --branch "$FOX_BRANCH" --path "$FOX_ROOT"
+          echo "=== Disk usage after sync ==="
+          df -h /
+          du -sh "$FOX_ROOT" || true
 
       - name: Setup Device Tree, Common Tree & Latest Modules (17.0 / sixteen-mck)
         shell: bash
@@ -235,6 +248,9 @@ jobs:
           # Disable external clone in vendorsetup.sh since we already cloned common tree above
           rm -f "$DEVICE_PATH/vendorsetup.sh"
 
+          # Free temporary clone directories
+          rm -rf "$RUNNER_TEMP/orangefox-scripts" "$RUNNER_TEMP/akif_kernel"
+
       - name: Preflight Verification
         shell: bash
         run: |
@@ -271,10 +287,37 @@ jobs:
           cat "$DEVICE_PATH/AndroidProducts.mk"
           cat "$COMMON_PATH/common.mk"
 
-      - name: Build OrangeFox vendor_boot image
+      - name: Prepare build script & generate Soong/Ninja graph
         shell: bash
         run: |
           set -euo pipefail
+          cd "$FOX_ROOT"
+          mkdir -p "$GITHUB_WORKSPACE/output"
+          rm -f "$RUNNER_TEMP/ofox_build_done"
+
+          # Disable Windows host cross-compilation in AOSP so Soong never attempts to build Windows host DLLs/targets
+          find build -name "envsetup.mk" -exec sed -i 's/HOST_CROSS_OS := windows/HOST_CROSS_OS :=/g' {} + 2>/dev/null || true
+
+          cat > "$RUNNER_TEMP/ofox_build_phase.sh" <<'PHASE_EOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+
+          PHASE_NAME="${1:?phase name required}"
+          PHASE_TARGET="${2:?target required}"
+          PHASE_MINUTES="${3:-0}"
+          DONE_FLAG="$RUNNER_TEMP/ofox_build_done"
+          LOG_FILE="$GITHUB_WORKSPACE/output/build-vendorboot.log"
+
+          if [ -f "$DONE_FLAG" ] && [ -s "$FOX_ROOT/out/target/product/$DEVICE_NAME/vendor_boot.img" ]; then
+            echo "=== [$PHASE_NAME] SKIPPED: vendor_boot.img already built ==="
+            exit 0
+          fi
+
+          # Keep Runner processes protected from OOM killer
+          for p in $(pgrep -f 'Runner\.(Listener|Worker)' || true); do
+            echo -1000 | sudo tee "/proc/$p/oom_score_adj" >/dev/null || true
+          done
+
           cd "$FOX_ROOT"
           mkdir -p "$GITHUB_WORKSPACE/output"
           set +u
@@ -289,13 +332,9 @@ jobs:
           export FOX_VIRTUAL_AB_DEVICE=1
           export FOX_VANILLA_BUILD=1
           export LC_ALL=C
-
-          # Disable Windows host cross-compilation in AOSP so Soong never attempts to build Windows host DLLs/targets
-          find build -name "envsetup.mk" -exec sed -i 's/HOST_CROSS_OS := windows/HOST_CROSS_OS :=/g' {} + 2>/dev/null || true
           export HOST_CROSS_OS=""
 
           source build/envsetup.sh
-
           if [ "$FOX_BRANCH" = "14.1" ]; then
             lunch "${PRODUCT_NAME}-ap2a-eng"
           else
@@ -310,35 +349,119 @@ jobs:
             cp -f /tmp/Infinix-X678B/fox_env.sh /tmp/X678B/fox_env.sh
           fi
 
-          # Cap parallelism & runtime heaps so Clang/LLD/Soong never starve Runner.Listener
           CPUS="$(nproc)"
-          if [ "$CPUS" -gt 2 ]; then
-            BUILD_JOBS=$((CPUS - 1))
-          else
+          MEM_MB="$(awk '/MemTotal:/{print int($2/1024)}' /proc/meminfo)"
+          if [ "$MEM_MB" -ge 14000 ] || [ "$CPUS" -le 2 ]; then
             BUILD_JOBS="$CPUS"
+          else
+            BUILD_JOBS=$((CPUS - 1))
           fi
-          export JAVA_TOOL_OPTIONS="-Xmx3g"
-          export GOGC=50
+          export JAVA_TOOL_OPTIONS="-Xmx2g"
+          export GOGC=40
+          export GOMEMLIMIT=4GiB
+          export GOMAXPROCS="$BUILD_JOBS"
           export SOONG_GEN_COMPDB=0
-          echo "Runner CPUs=$CPUS -> BUILD_JOBS=$BUILD_JOBS"
+
+          echo "=== [$PHASE_NAME] CPUs=$CPUS Mem=${MEM_MB}MB BUILD_JOBS=$BUILD_JOBS target='$PHASE_TARGET' max=${PHASE_MINUTES}m ==="
           free -h
+          swapon --show || true
           df -h /
 
           (
             while true; do
-              sleep 120
-              echo "[heartbeat $(date -u +%H:%M:%S)] $(free -m | awk '/Mem:/{printf "mem=%s/%sMB ",$3,$2} /Swap:/{printf "swap=%s/%sMB ",$3,$2}')$(df -h / | awk 'NR==2{printf "disk_free=%s",$4}')"
+              sleep 60
+              echo "[hb $(date -u +%H:%M:%S)] $(free -m | awk '/Mem:/{printf "mem=%s/%sMB ",$3,$2} /Swap:/{printf "swap=%s/%sMB ",$3,$2}')$(df -h / | awk 'NR==2{printf "disk_free=%s ",$4}')$(awk '{printf "load=%s",$1}' /proc/loadavg)"
             done
           ) &
           HB_PID=$!
           trap 'kill "$HB_PID" 2>/dev/null || true' EXIT
 
-          # Build OrangeFox vendor_boot image directly (automatically compiles all device packages without host cross-compilation)
-          m -j"$BUILD_JOBS" adbd vendorbootimage 2>&1 | tee "$GITHUB_WORKSPACE/output/build-vendorboot.log"
+          START_TS=$(date +%s)
+          read -r -a TARGET_ARGS <<< "$PHASE_TARGET"
+          SOONG_UI="$FOX_ROOT/build/soong/soong_ui.bash"
+          test -x "$SOONG_UI"
+          set +e
+          if [ "$PHASE_MINUTES" -gt 0 ]; then
+            # Run at lower CPU/IO priority so Runner.Listener is never starved;
+            # call soong_ui.bash directly (not shell function `m`) so timeout/nice/ionice work;
+            # SIGINT lets Ninja cleanly flush .ninja_log and .ninja_deps on checkpoint;
+            # tee -i ignores SIGINT so trailing build output is flushed completely.
+            timeout -s INT -k 60 "${PHASE_MINUTES}m" nice -n 10 ionice -c 3 "$SOONG_UI" --make-mode -j"$BUILD_JOBS" "${TARGET_ARGS[@]}" 2>&1 | tee -ia "$LOG_FILE"
+            RC=${PIPESTATUS[0]}
+          else
+            nice -n 10 ionice -c 3 "$SOONG_UI" --make-mode -j"$BUILD_JOBS" "${TARGET_ARGS[@]}" 2>&1 | tee -ia "$LOG_FILE"
+            RC=${PIPESTATUS[0]}
+          fi
+          set -e
+          END_TS=$(date +%s)
+          ELAPSED=$((END_TS - START_TS))
+
           kill "$HB_PID" 2>/dev/null || true
+          wait "$HB_PID" 2>/dev/null || true
           trap - EXIT
 
-          # Verify generated vendor_boot.img and ramdisk contents
+          # Wait briefly for any lingering compiler/linker children to release memory
+          sleep 2
+
+          echo "=== [$PHASE_NAME] Snapshot: RC=$RC elapsed=${ELAPSED}s ==="
+          free -h
+          swapon --show || true
+          df -h /
+          du -sh "$FOX_ROOT/out" 2>/dev/null || true
+          sudo dmesg -T 2>/dev/null | grep -iE 'oom|killed process|out of memory|no space|i/o error' | tail -n 10 || true
+          echo "--- last 15 lines of build log ---"
+          tail -n 15 "$LOG_FILE" 2>/dev/null || true
+
+          if [ "$RC" -eq 0 ]; then
+            if [ "$PHASE_TARGET" != "nothing" ] && [ -s "$FOX_ROOT/out/target/product/$DEVICE_NAME/vendor_boot.img" ]; then
+              touch "$DONE_FLAG"
+              echo "=== [$PHASE_NAME] BUILD COMPLETE ==="
+            fi
+            exit 0
+          fi
+
+          # Clean checkpoint timeout: let the next phase resume Ninja incrementally
+          if [ "$PHASE_MINUTES" -gt 0 ] && [ "$RC" -eq 124 ]; then
+            echo "=== [$PHASE_NAME] CHECKPOINT REACHED (${ELAPSED}s) - resuming in next step ==="
+            exit 0
+          fi
+          if [ "$PHASE_MINUTES" -gt 0 ] && { [ "$RC" -eq 130 ] || [ "$RC" -eq 143 ]; } && [ "$ELAPSED" -ge $((PHASE_MINUTES * 60 - 15)) ]; then
+            echo "=== [$PHASE_NAME] CHECKPOINT SIGNAL ($RC after ${ELAPSED}s) - resuming in next step ==="
+            exit 0
+          fi
+
+          echo "=== [$PHASE_NAME] REAL FAILURE (RC=$RC) ==="
+          tail -n 60 "$LOG_FILE" 2>/dev/null || true
+          exit "$RC"
+          PHASE_EOF
+          chmod +x "$RUNNER_TEMP/ofox_build_phase.sh"
+          "$RUNNER_TEMP/ofox_build_phase.sh" "Soong" "nothing" 12
+
+      - name: Build OrangeFox (Phase 1 - max 14m)
+        shell: bash
+        run: '"$RUNNER_TEMP/ofox_build_phase.sh" "Phase 1" "adbd vendorbootimage" 14'
+
+      - name: Build OrangeFox (Phase 2 - max 14m)
+        shell: bash
+        run: '"$RUNNER_TEMP/ofox_build_phase.sh" "Phase 2" "adbd vendorbootimage" 14'
+
+      - name: Build OrangeFox (Phase 3 - max 14m)
+        shell: bash
+        run: '"$RUNNER_TEMP/ofox_build_phase.sh" "Phase 3" "adbd vendorbootimage" 14'
+
+      - name: Build OrangeFox (Phase 4 - max 20m)
+        shell: bash
+        run: '"$RUNNER_TEMP/ofox_build_phase.sh" "Phase 4" "adbd vendorbootimage" 20'
+
+      - name: Build OrangeFox (Phase 5 - max 20m)
+        shell: bash
+        run: '"$RUNNER_TEMP/ofox_build_phase.sh" "Phase 5" "adbd vendorbootimage" 20'
+
+      - name: Verify generated vendor_boot image
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f "$RUNNER_TEMP/ofox_build_done"
           test -s "$FOX_ROOT/out/target/product/$DEVICE_NAME/vendor_boot.img"
           echo "vendor_boot.img generated successfully:"
           ls -lh "$FOX_ROOT/out/target/product/$DEVICE_NAME/vendor_boot.img"
