@@ -54,23 +54,30 @@ jobs:
         with:
           swap-size-gb: 20
 
-      - name: Tune memory, protect runner, and inspect resources
+      - name: Tune memory, enable zram, protect runner, and inspect resources
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          # Enable zstd zram at higher priority than disk swap so sudden Go/Clang spikes compress in RAM
+          # instead of stalling on Azure SSD swap.
+          if sudo modprobe zram num_devices=1 2>/dev/null; then
+            ZRAM_BYTES=$(( $(awk '/MemTotal:/{print $2}' /proc/meminfo) * 1024 / 2 ))
+            echo zstd | sudo tee /sys/block/zram0/comp_algorithm >/dev/null || true
+            echo "$ZRAM_BYTES" | sudo tee /sys/block/zram0/disksize >/dev/null
+            sudo mkswap /dev/zram0 >/dev/null
+            sudo swapon -p 100 /dev/zram0 || true
+          fi
           sudo sysctl -w vm.swappiness=60
           sudo sysctl -w vm.vfs_cache_pressure=50
-          for p in $(pgrep -f 'Runner\.(Listener|Worker)' || true); do
-            echo -1000 | sudo tee "/proc/$p/oom_score_adj" >/dev/null || true
-          done
           cat > "$RUNNER_TEMP/ci_diag.sh" <<'DIAG_EOF'
           #!/usr/bin/env bash
           set +e
           MSG="${1:-heartbeat}"
           [ -z "${GH_TOKEN:-}" ] && exit 0
           RID_FILE="$RUNNER_TEMP/ci_diag_rid"
+          HIST_FILE="$RUNNER_TEMP/ci_diag_hist"
           if [ ! -s "$RID_FILE" ]; then
             existing=$(curl -sf -H "Authorization: Bearer $GH_TOKEN" "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/tags/ci-diag" 2>/dev/null | python3 -c "import sys,json; print(json.load(sys.stdin).get('id',''))" 2>/dev/null || true)
             if [ -n "$existing" ]; then
@@ -84,15 +91,21 @@ jobs:
           fi
           RID=$(cat "$RID_FILE" 2>/dev/null || true)
           [ -z "$RID" ] && exit 0
-          BODY=$(printf 'run=%s sha=%s time=%s\n%s\n' "$GITHUB_RUN_ID" "${GITHUB_SHA:0:7}" "$(date -u +%H:%M:%S)" "$MSG" | python3 -c 'import sys,json; print(json.dumps({"body": sys.stdin.read()[:60000]}))')
+          printf '[%s] %s\n' "$(date -u +%H:%M:%S)" "$MSG" >> "$HIST_FILE"
+          tail -n 30 "$HIST_FILE" > "${HIST_FILE}.tmp" && mv -f "${HIST_FILE}.tmp" "$HIST_FILE"
+          BODY=$( { printf 'run=%s sha=%s\n' "$GITHUB_RUN_ID" "${GITHUB_SHA:0:7}"; cat "$HIST_FILE"; } | python3 -c 'import sys,json; print(json.dumps({"body": sys.stdin.read()[:60000]}))')
           curl -sf -X PATCH -H "Authorization: Bearer $GH_TOKEN" -H "Content-Type: application/json" \
             -d "$BODY" "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/$RID" >/dev/null 2>&1 || true
           DIAG_EOF
           chmod +x "$RUNNER_TEMP/ci_diag.sh"
+          rm -f "$RUNNER_TEMP/ci_diag_hist"
           echo "=== CPU / Memory / Swap / Disk ==="
-          INFO=$(printf "CPUs=%s\n%s\n%s\n%s\n%s\n" "$(nproc)" "$(free -h)" "$(swapon --show)" "$(df -h / /mnt 2>/dev/null | uniq)" "$(lsblk -o NAME,SIZE,TYPE,MOUNTPOINT 2>/dev/null || true)")
+          INFO=$(printf "CPUs=%s | %s | %s | %s" "$(nproc)" "$(free -m | awk '/Mem:/{printf "mem=%s/%sMB",$3,$2}')" "$(swapon --show --noheadings | awk '{printf "%s=%s(%s) ",$1,$3,$5}')" "$(df -h / | awk 'NR==2{printf "disk_free=%s(%s)",$4,$5}')")
           echo "$INFO"
-          "$RUNNER_TEMP/ci_diag.sh" "STEP5_RESOURCES:\n$INFO" || true
+          swapon --show
+          df -h / /mnt 2>/dev/null | uniq
+          lsblk -o NAME,SIZE,TYPE,MOUNTPOINT 2>/dev/null || true
+          "$RUNNER_TEMP/ci_diag.sh" "STEP5 $INFO" || true
 
       - name: Install Android build dependencies
         shell: bash
@@ -381,22 +394,25 @@ jobs:
 
           CPUS="$(nproc)"
           MEM_MB="$(awk '/MemTotal:/{print int($2/1024)}' /proc/meminfo)"
+          TASKSET_MASK=""
+          HB_INTERVAL=30
           if [ "$PHASE_TARGET" = "nothing" ]; then
-            # Bound Soong's Go AST/module spike so it never pushes the runner into swap freeze.
-            # Run 53184308495 froze right after soong_build hit 8.1GB RSS @ 344% CPU with 0MB swap used.
-            if [ "$MEM_MB" -ge 14000 ]; then
-              export GOMAXPROCS=2
-              export GOGC=50
-              export GOMEMLIMIT="9500MiB"
+            # soong_ui strips GOMAXPROCS/GOMEMLIMIT from child env, so use kernel CPU affinity (taskset)
+            # to physically keep cores 2-3 free for Runner.Worker/kswapd/zram during soong_build!
+            HB_INTERVAL=10
+            if [ "$CPUS" -ge 4 ]; then
+              TASKSET_MASK="0,1"
               BUILD_JOBS=2
+            elif [ "$CPUS" -ge 2 ]; then
+              TASKSET_MASK="0"
+              BUILD_JOBS=1
             else
-              export GOMAXPROCS=1
-              export GOGC=25
-              export GOMEMLIMIT="5500MiB"
               BUILD_JOBS=1
             fi
           elif [ "$MEM_MB" -ge 14000 ] && [ "$CPUS" -gt 2 ]; then
-            # Leave 1 CPU + RAM headroom for Runner.Worker and telemetry during heavy clang++/ld.lld links.
+            # Leave 1 CPU physically free for Runner.Worker and telemetry during heavy clang++/ld.lld links.
+            LAST_CORE=$((CPUS - 2))
+            TASKSET_MASK="0-${LAST_CORE}"
             BUILD_JOBS=$((CPUS - 1))
           else
             BUILD_JOBS="$CPUS"
@@ -404,24 +420,21 @@ jobs:
           export JAVA_TOOL_OPTIONS="-Xmx3g"
           export SOONG_GEN_COMPDB=0
 
-          echo "=== [$PHASE_NAME] CPUs=$CPUS Mem=${MEM_MB}MB BUILD_JOBS=$BUILD_JOBS target='$PHASE_TARGET' max=${PHASE_MINUTES}m ==="
+          echo "=== [$PHASE_NAME] CPUs=$CPUS Mem=${MEM_MB}MB BUILD_JOBS=$BUILD_JOBS taskset=${TASKSET_MASK:-none} target='$PHASE_TARGET' max=${PHASE_MINUTES}m ==="
           free -h
           swapon --show || true
           df -h /
 
           (
             while true; do
-              sleep 30
+              sleep "$HB_INTERVAL"
               stats=$(free -m | awk '/Mem:/{printf "mem=%s/%sMB ",$3,$2} /Swap:/{printf "swap=%s/%sMB ",$3,$2}')
-              dsk=$(df -h / | awk 'NR==2{printf "disk_free=%s (%s)",$4,$5}')
-              ld=$(awk '{print $1" "$2}' /proc/loadavg)
-              top_ps=$(ps -eo pid,pcpu,pmem,rss,comm --sort=-rss 2>/dev/null | head -n 5 | tr '\n' '|' || true)
-              last_lines=$(tail -n 3 "$LOG_FILE" 2>/dev/null | cut -c1-140 || true)
-              echo "[hb $(date -u +%H:%M:%S)] ${stats}${dsk} load=${ld} | ${last_lines}"
-              "$RUNNER_TEMP/ci_diag.sh" "[$PHASE_NAME] ${stats}${dsk} load=${ld}
-          PS: ${top_ps}
-          LOG:
-          ${last_lines}" || true
+              dsk=$(df -h / | awk 'NR==2{printf "disk=%s(%s)",$4,$5}')
+              ld=$(awk '{print $1}' /proc/loadavg)
+              top_ps=$(ps -eo pcpu,rss,comm --sort=-rss --no-headers 2>/dev/null | head -n 3 | awk '{printf "%s:%.0f%%/%dM ",$3,$1,$2/1024}')
+              last_line=$(tail -n 1 "$LOG_FILE" 2>/dev/null | cut -c1-100 || true)
+              echo "[hb $(date -u +%H:%M:%S)] ${stats}${dsk} load=${ld} | ${top_ps}| ${last_line}"
+              "$RUNNER_TEMP/ci_diag.sh" "[$PHASE_NAME] ${stats}${dsk} ld=${ld} | ${top_ps}| ${last_line}" || true
             done
           ) &
           HB_PID=$!
@@ -431,13 +444,17 @@ jobs:
           read -r -a TARGET_ARGS <<< "$PHASE_TARGET"
           SOONG_UI="$FOX_ROOT/build/soong/soong_ui.bash"
           test -x "$SOONG_UI"
+          RUN_PREFIX=(nice -n 10)
+          if [ -n "$TASKSET_MASK" ]; then
+            RUN_PREFIX=(taskset -c "$TASKSET_MASK" nice -n 10)
+          fi
           # Redirect directly to $LOG_FILE (no pipe to `tee`) so timeout can never hang on an inherited stdout fd.
           set +e
           if [ "$PHASE_MINUTES" -gt 0 ]; then
-            timeout -s INT -k 60 "${PHASE_MINUTES}m" nice -n 10 "$SOONG_UI" --make-mode -j"$BUILD_JOBS" "${TARGET_ARGS[@]}" >>"$LOG_FILE" 2>&1
+            timeout -s INT -k 60 "${PHASE_MINUTES}m" "${RUN_PREFIX[@]}" "$SOONG_UI" --make-mode -j"$BUILD_JOBS" "${TARGET_ARGS[@]}" >>"$LOG_FILE" 2>&1
             RC=$?
           else
-            nice -n 10 "$SOONG_UI" --make-mode -j"$BUILD_JOBS" "${TARGET_ARGS[@]}" >>"$LOG_FILE" 2>&1
+            "${RUN_PREFIX[@]}" "$SOONG_UI" --make-mode -j"$BUILD_JOBS" "${TARGET_ARGS[@]}" >>"$LOG_FILE" 2>&1
             RC=$?
           fi
           set -e
