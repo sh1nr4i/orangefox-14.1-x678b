@@ -373,6 +373,9 @@ jobs:
             TASKSET_MASK="0-${LAST_CORE}"
             BUILD_JOBS=$((CPUS - 1))
           elif [ "$MEM_MB" -lt 10000 ]; then
+            if [ "$CPUS" -ge 2 ]; then
+              TASKSET_MASK="0"
+            fi
             BUILD_JOBS=1
           else
             BUILD_JOBS="$CPUS"
@@ -405,9 +408,34 @@ jobs:
           NINJA_BIN="$FOX_ROOT/prebuilts/build-tools/linux-x86/bin/ninja"
           COMBINED_NINJA="$FOX_ROOT/out/combined-${PRODUCT_NAME}.ninja"
           test -x "$SOONG_UI"
-          RUN_PREFIX=(nice -n 10)
+          RUN_PREFIX=(nice -n 15)
           if [ -n "$TASKSET_MASK" ]; then
-            RUN_PREFIX=(taskset -c "$TASKSET_MASK" nice -n 10)
+            RUN_PREFIX=(taskset -c "$TASKSET_MASK" nice -n 15)
+          fi
+          # Dedicated predeps mode: pre-build OrangeFox prebuilt/Android.mk POST_INSTALL deps
+          # (prevents tzdata_twrp/twrp_ramdisk/nano_twrp race on BUILD_PHONY_PACKAGE)
+          if [ "$PHASE_TARGET" = "__PREDEPS__" ] && [ -x "$NINJA_BIN" ] && [ -s "$COMBINED_NINJA" ]; then
+            PREDEP_START=$(date +%s)
+            for predep in \
+              tzdata \
+              plat_service_contexts \
+              plat_hwservice_contexts \
+              vndservice_contexts \
+              vendor_hwservice_contexts \
+              plat_keystore2_key_contexts \
+              mke2fs.conf \
+              nano \
+              libncurses; do
+              echo "  [predep] $predep"
+              set +e
+              timeout -s INT -k 30 6m "${RUN_PREFIX[@]}" "$NINJA_BIN" -f "$COMBINED_NINJA" -j"$BUILD_JOBS" "$predep" >>"$LOG_FILE" 2>&1
+              PRC=$?
+              set -e
+              echo "  [predep] $predep rc=$PRC"
+            done
+            ls -lh "$FOX_ROOT/out/target/product/$DEVICE_NAME/system/usr/share/zoneinfo/tzdata" 2>/dev/null || echo "  [predep] WARNING: tzdata output missing!"
+            echo "=== [$PHASE_NAME] Completed in $(( $(date +%s) - PREDEP_START ))s ==="
+            exit 0
           fi
           # Reuse the generated combined ninja graph directly in Phases 1..N so soong_build never re-runs!
           if [ "$PHASE_TARGET" != "nothing" ] && [ -x "$NINJA_BIN" ] && [ -s "$COMBINED_NINJA" ]; then
@@ -467,7 +495,11 @@ jobs:
           exit "$RC"
           PHASE_EOF
           chmod +x "$RUNNER_TEMP/ofox_build_phase.sh"
-          "$RUNNER_TEMP/ofox_build_phase.sh" "Soong" "nothing" 12
+          "$RUNNER_TEMP/ofox_build_phase.sh" "Soong" "nothing" 20
+
+      - name: Pre-build OrangeFox POST_INSTALL deps
+        shell: bash
+        run: '"$RUNNER_TEMP/ofox_build_phase.sh" "Pre-deps" "__PREDEPS__" 0'
 
       - name: Build OrangeFox (Phase 1 - max 14m)
         shell: bash
